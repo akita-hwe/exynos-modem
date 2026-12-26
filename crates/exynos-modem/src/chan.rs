@@ -8,6 +8,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,12 +38,45 @@ pub fn run(dev: &Path, handler: &dyn Handler) {
     }
 }
 
+/// Wait until the channel has data, without issuing a read() that would time
+/// out. The vendor cpif driver's poll() waits on the RX waitqueue; its read()
+/// returns 0 after a 100 ms timeout and logs every timeout to the kernel log.
+fn wait_readable(fd: i32) -> io::Result<bool> {
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            return Ok(true);
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Ok(false);
+        }
+    }
+}
+
 fn serve(dev: &Path, handler: &dyn Handler) -> io::Result<()> {
     let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
+    let fd = f.as_raw_fd();
     let mut buf = vec![0u8; MAX_MSG];
     loop {
+        if !wait_readable(fd)? {
+            return Ok(());
+        }
         let n = match f.read(&mut buf) {
-            Ok(0) => return Ok(()),
+            // Vendor cpif read() returns 0 when its RX queue is empty (not
+            // EOF); keep the port open instead of closing and losing requests.
+            Ok(0) => continue,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
