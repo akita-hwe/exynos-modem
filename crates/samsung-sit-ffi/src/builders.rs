@@ -621,6 +621,33 @@ pub unsafe extern "C" fn samsung_sit_build_get_facility_lock(
     emit_bytes(sit::build_get_facility_lock(token, facility), out, out_len)
 }
 
+/// Build a `SIM_VERIFY_PIN1` (0x0201) request. `pin` is a 4-8 digit ASCII
+/// string; `aid` is the application's AID (at most 16 bytes, zero-padded on
+/// the wire). The caller must never log the returned frame.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_verify_sim_pin1(
+    token: u16,
+    pin: *const c_char,
+    aid: *const u8,
+    aid_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let pin = match cstr(pin) {
+        Ok(s) => s,
+        Err(s) => return s,
+    };
+    let aid = match in_slice(aid, aid_len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    emit_result(
+        sit::build_sim_verify_pin1(token, pin, aid),
+        out,
+        out_len,
+    )
+}
+
 /// Build a send request: `SEND_SMS` (0x0100), `SEND_SMS_EXPECT_MORE` (0x0101)
 /// when more parts of the same message follow, or the IMS `SEND_SMS` (0x0d1b)
 /// when `over_ims` is set.

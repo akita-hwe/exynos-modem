@@ -186,6 +186,31 @@ pub fn parse_facility_lock(frame: &[u8]) -> Result<bool, SitError> {
     Ok(*frame.get(13).ok_or(SitError::Truncated)? != 0)
 }
 
+/// Build a `SIM_VERIFY_PIN1` (0x0201) request: a 38-byte frame carrying a
+/// 4-8 digit ASCII PIN and the application's AID.
+///
+/// Layout (offsets in the full frame): `u8 pin_len @12`, `pin @13..20` (8
+/// zero-padded bytes), `u8 aid_len @21`, `aid @22..37` (16 zero-padded
+/// bytes). Like the stock RIL and the bring-up script, the AID is always
+/// sent as a 16-byte zero-padded field. A rejected PIN comes back as
+/// `CpStatus(3)` (RIL `PASSWORD_INCORRECT`); the CP never gets a retry from
+/// this builder.
+pub fn build_sim_verify_pin1(token: u16, pin: &str, aid: &[u8]) -> Result<Vec<u8>, SitError> {
+    let pin = pin.as_bytes();
+    if pin.len() < 4 || pin.len() > 8 || !pin.iter().all(u8::is_ascii_digit) {
+        return Err(SitError::ArgOutOfRange("SIM PIN"));
+    }
+    if aid.is_empty() || aid.len() > SIM_IO_MAX_AID {
+        return Err(SitError::ArgOutOfRange("SIM AID"));
+    }
+    let mut body = [0u8; 30];
+    body[4] = pin.len() as u8;
+    body[5..5 + pin.len()].copy_from_slice(pin);
+    body[13] = SIM_IO_MAX_AID as u8;
+    body[14..14 + aid.len()].copy_from_slice(aid);
+    Ok(crate::frame_header(msg_id::SIM_VERIFY_PIN1, token, &body))
+}
+
 // ---- SIM_IO (0x0208) ----
 
 /// Fixed request body size (the frame is 572 bytes).
@@ -617,5 +642,46 @@ mod tests {
         ];
         assert!(!parse_facility_lock(&unlocked).unwrap());
         assert!(parse_facility_lock(&locked).unwrap());
+    }
+
+    /// SIM_VERIFY_PIN1 (0x0201) layout: 38 bytes, PIN at @12/@13, AID at @21/@22.
+    #[test]
+    fn verify_pin1_layout() {
+        let req = build_sim_verify_pin1(0x1234, "1234", &AID).unwrap();
+        assert_eq!(req.len(), 38);
+        assert_eq!(&req[..8], &[0x00, 0x00, 0x01, 0x02, 38, 0x00, 0x34, 0x12]);
+        assert_eq!(&req[8..12], &[0, 0, 0, 0]);
+        assert_eq!(req[12], 4);
+        assert_eq!(&req[13..17], b"1234");
+        assert!(req[17..21].iter().all(|&b| b == 0));
+        assert_eq!(req[21], 16);
+        assert_eq!(&req[22..38], &AID);
+
+        // A short AID is zero-padded into the full 16-byte field.
+        let short = build_sim_verify_pin1(1, "12345678", &AID[..7]).unwrap();
+        assert_eq!(short[12], 8);
+        assert_eq!(&short[13..21], b"12345678");
+        assert_eq!(short[21], 16);
+        assert_eq!(&short[22..29], &AID[..7]);
+        assert!(short[29..38].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn verify_pin1_rejects_bad_arguments() {
+        for pin in ["", "123", "123456789", "12a4", " 1234"] {
+            assert!(matches!(
+                build_sim_verify_pin1(1, pin, &AID),
+                Err(SitError::ArgOutOfRange("SIM PIN"))
+            ));
+        }
+        assert!(matches!(
+            build_sim_verify_pin1(1, "1234", &[]),
+            Err(SitError::ArgOutOfRange("SIM AID"))
+        ));
+        let too_long = [0u8; SIM_IO_MAX_AID + 1];
+        assert!(matches!(
+            build_sim_verify_pin1(1, "1234", &too_long),
+            Err(SitError::ArgOutOfRange("SIM AID"))
+        ));
     }
 }

@@ -1128,6 +1128,18 @@ SamsungSitStatus samsung_sit_build_get_facility_lock(uint16_t token,
                                                      size_t *out_len);
 
 /*
+ Build a `SIM_VERIFY_PIN1` (0x0201) request. `pin` is a 4-8 digit ASCII
+ string; `aid` is the application's AID (at most 16 bytes, zero-padded on
+ the wire). The caller must never log the returned frame.
+ */
+SamsungSitStatus samsung_sit_build_verify_sim_pin1(uint16_t token,
+                                                   const char *pin,
+                                                   const uint8_t *aid,
+                                                   size_t aid_len,
+                                                   uint8_t **out,
+                                                   size_t *out_len);
+
+/*
  Build a send request: `SEND_SMS` (0x0100), `SEND_SMS_EXPECT_MORE` (0x0101)
  when more parts of the same message follow, or the IMS `SEND_SMS` (0x0d1b)
  when `over_ims` is set.
