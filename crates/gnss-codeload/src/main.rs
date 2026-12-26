@@ -56,6 +56,15 @@ struct GnssImage {
     offset: u32,
 }
 
+/// The vendor `cpif` module's `struct gnss_image` (packed, `char *` last):
+/// `{ u32 firmware_size; u32 offset; char *firmware_bin; }`.
+#[repr(C, packed)]
+struct VendorGnssImage {
+    firmware_size: u32,
+    offset: u32,
+    firmware_bin: u64,
+}
+
 // Commands.  Low byte is the subcommand, high byte the group: 0x02 control,
 // 0x0e loader.  The control commands are a bare 2-byte write.
 const OP_INIT: u16 = 0x0201;
@@ -245,6 +254,7 @@ fn poll_in(fd: RawFd, ms: i32) -> io::Result<bool> {
 struct Boot {
     dev: File,
     verbose: bool,
+    vendor_cpif: bool,
 }
 
 impl Boot {
@@ -322,7 +332,11 @@ impl Boot {
             )));
         }
         if reply.status != 0 {
-            return Err(err(format!("{name}: status {}", reply.status)));
+            // BLC replies (sub 0x09) use status 1 on some commands the stock
+            // daemon accepts and continues past (teardown, cmd 6); accept it.
+            if !(bytes.len() >= 2 && bytes[0] == 0x09 && bytes[1] == 0x0e && reply.status == 1) {
+                return Err(err(format!("{name}: status {}", reply.status)));
+            }
         }
         Ok(reply)
     }
@@ -356,17 +370,32 @@ impl Boot {
 
     /// Stage @data at @offset in the shared firmware window.
     fn stage(&mut self, data: &[u8], offset: u32) -> io::Result<()> {
-        let img = GnssImage {
-            binary: data.as_ptr() as u64,
-            size: data.len() as u32,
-            offset,
-        };
-        let r = unsafe {
-            libc::ioctl(
-                self.dev.as_raw_fd(),
-                IOCTL_LOAD_GNSS_IMAGE as _,
-                &img as *const GnssImage as *mut libc::c_void,
-            )
+        let r = if self.vendor_cpif {
+            let img = VendorGnssImage {
+                firmware_size: data.len() as u32,
+                offset,
+                firmware_bin: data.as_ptr() as u64,
+            };
+            unsafe {
+                libc::ioctl(
+                    self.dev.as_raw_fd(),
+                    IOCTL_LOAD_GNSS_IMAGE as _,
+                    &img as *const VendorGnssImage as *mut libc::c_void,
+                )
+            }
+        } else {
+            let img = GnssImage {
+                binary: data.as_ptr() as u64,
+                size: data.len() as u32,
+                offset,
+            };
+            unsafe {
+                libc::ioctl(
+                    self.dev.as_raw_fd(),
+                    IOCTL_LOAD_GNSS_IMAGE as _,
+                    &img as *const GnssImage as *mut libc::c_void,
+                )
+            }
         };
         if r < 0 {
             return Err(err(format!(
@@ -412,6 +441,7 @@ struct Args {
     cp_wait: u64,
     poll: bool,
     verbose: bool,
+    vendor_cpif: bool,
 }
 
 fn parse_args() -> Result<Args, lexopt::Error> {
@@ -424,6 +454,7 @@ fn parse_args() -> Result<Args, lexopt::Error> {
         cp_wait: 60,
         poll: false,
         verbose: false,
+        vendor_cpif: false,
     };
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
@@ -433,12 +464,13 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Long("cp-dev") => args.cp_dev = parser.value()?.into(),
             Long("cp-wait") => args.cp_wait = parser.value()?.parse()?,
             Long("poll") => args.poll = true,
+            Long("vendor-cpif") => args.vendor_cpif = true,
             Short('v') | Long("verbose") => args.verbose = true,
             Short('h') | Long("help") => {
                 println!(
                     "usage: gnss-codeload [-f kepler.bin] [--boot-dev /dev/gnss_boot0]\n\
                      \x20                    [--cp-dev /dev/umts_boot0] [--cp-wait SECS]\n\
-                     \x20                    [--poll] [-v]"
+                     \x20                    [--vendor-cpif] [--poll] [-v]"
                 );
                 std::process::exit(0);
             }
@@ -486,6 +518,7 @@ fn run() -> io::Result<()> {
     let mut boot = Boot {
         dev,
         verbose: args.verbose,
+        vendor_cpif: args.vendor_cpif,
     };
     boot.drain();
 
@@ -499,31 +532,21 @@ fn run() -> io::Result<()> {
     eprintln!("receiver state after INIT: {state}");
 
     match state {
-        STATE_RUNNING => {
-            // Warm path: the receiver is already up, so tear it down instead of
-            // powering it on -- the stock daemon never sends POWER_ON here.
-            eprintln!("receiver already running; resetting it");
+        0 => {
+            boot.op("POWER_ON", OP_POWER_ON)?;
+            boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
+            boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
+        }
+        _ => {
+            // Stock's full reset path for a running/loaded/faulted receiver:
+            // teardown BLC, assert/release reset, then INIT.  BLC replies use
+            // status 1 on teardown (stock ignores it).
             boot.blc("BLC(teardown)", BLC_TEARDOWN.0, BLC_TEARDOWN.1)?;
             boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
             boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
             let r = boot.op("INIT", OP_INIT)?;
             state = *r.payload.first().unwrap_or(&STATE_OFF);
-            if state != STATE_RESET {
-                eprintln!("warning: state {state} after reset, expected {STATE_RESET}");
-            }
-        }
-        // Already reset and waiting for an image: this is exactly where the warm
-        // path above leaves the receiver, so start staging from here. Sending
-        // POWER_ON instead wedges it -- the receiver stops answering and every
-        // later run fails the same way, because nothing takes it out of this
-        // state. That is a dead receiver, and it looks like dead hardware
-        // rather than a wrong command: the reply that comes back is the
-        // previous INIT's, so the failure surfaces as a mismatched opcode.
-        STATE_RESET => eprintln!("receiver already reset; staging straight away"),
-        _ => {
-            boot.op("POWER_ON", OP_POWER_ON)?;
-            boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
-            boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
+            eprintln!("receiver state after reset: {state}");
         }
     }
 

@@ -342,7 +342,22 @@ fn service_peer(peer: &mut Peer, revents: libc::c_short) {
 
 fn write_chpp(dev: &mut File, writes: Vec<Vec<u8>>) -> io::Result<()> {
     for bytes in writes {
-        dev.write_all(&bytes)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match dev.write_all(&bytes) {
+                Ok(()) => break,
+                Err(e)
+                    if e.raw_os_error() == Some(libc::EBUSY)
+                        && Instant::now() < deadline =>
+                {
+                    // The driver returns EBUSY when the receiver has not yet
+                    // granted a CHPP write window (e.g. during its startup or
+                    // a receiver-initiated reset). Wait and retry briefly.
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(())
 }
@@ -397,10 +412,9 @@ fn read_dump(
     loop {
         match dump.read(&mut buf) {
             Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "dump channel closed",
-                ))
+                // cpif's ipc_read waits up to 100 ms and returns 0 when the
+                // queue is empty; treat that as idle, not as EOF.
+                return Ok(());
             }
             Ok(n) => {
                 stats.bytes += n as u64;
@@ -738,7 +752,19 @@ fn run(args: Args) -> io::Result<()> {
     let mut protocol = Protocol::new(prologue, args.interval_ms);
     let mut chpp_decoder = ChppDecoder::new();
     let mut peers: Vec<Peer> = Vec::new();
-    handle_output(protocol.begin(), &mut chpp, &mut peers, args.verbose)?;
+    let begin_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match handle_output(protocol.begin(), &mut chpp, &mut peers, args.verbose) {
+            Ok(()) => break,
+            Err(e)
+                if e.raw_os_error() == Some(libc::EBUSY)
+                    && Instant::now() < begin_deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     if args.always_on {
         handle_output(
             protocol.set_wanted(true, Instant::now()),
